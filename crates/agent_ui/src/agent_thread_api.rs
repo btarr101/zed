@@ -31,9 +31,9 @@ mod server {
     use agent_client_protocol::v2::schema as acp_v2;
     use agent_settings::AgentSettings;
     use agent_thread_api::{
-        ApiRequest, ApiResponse, CreateThreadParams, DiscoveryFile, MAX_EVENT_RECORDS, MAX_REQUEST_BYTES,
-        PROTOCOL_VERSION, PromptParams, SubscribeParams, ThreadIdParams, ThreadInfo, ThreadState, Transport,
-        methods,
+        ApiRequest, ApiResponse, CreateThreadParams, DiscoveryFile, MAX_EVENT_RECORDS,
+        MAX_REQUEST_BYTES, PROTOCOL_VERSION, PromptParams, SubscribeParams, ThreadIdParams,
+        ThreadInfo, ThreadState, Transport, methods,
     };
     use anyhow::{Context as _, Result, anyhow, bail};
     use gpui::{App, Context, Entity, Subscription, Task};
@@ -45,7 +45,8 @@ mod server {
     use workspace::{AppState as WorkspaceAppState, Workspace};
 
     use crate::{
-        Agent, AgentInitialContent, AgentPanel, AgentThreadSource, conversation_view::ThreadView,
+        Agent, AgentInitialContent, AgentPanel, AgentThreadSource,
+        conversation_view::ThreadView,
         thread_metadata_store::{ThreadMetadata, ThreadMetadataStore},
     };
 
@@ -76,8 +77,9 @@ mod server {
                 .filter_map(|workspace| workspace.upgrade())
                 .collect::<Vec<_>>();
             for workspace in workspaces {
-                if let Some(root) = single_local_root(workspace.read(cx).project(), cx)
-                    && let Err(error) = start_server(root, cx)
+                let project = workspace.read(cx).project().clone();
+                if let Some(root) = single_workspace_root(&project, cx)
+                    && let Err(error) = start_server(&project, root, cx)
                 {
                     log::warn!("agent thread api: {error:#}");
                 }
@@ -91,21 +93,23 @@ mod server {
             return;
         }
         let project = workspace.project().clone();
-        if let Some(root) = single_local_root(&project, cx) {
-            if let Err(error) = start_server(root, &mut **cx) {
+        if let Some(root) = single_workspace_root(&project, cx) {
+            if let Err(error) = start_server(&project, root, &mut **cx) {
                 log::warn!("agent thread api: {error:#}");
             }
             return;
         }
 
         // Worktrees can arrive after the workspace is created. Poll briefly so
-        // the API is available as soon as the project has its single local root.
+        // the API is available as soon as the project has its single root.
         cx.spawn(async move |_workspace, cx| {
             for _ in 0..600 {
-                cx.background_executor().timer(Duration::from_millis(100)).await;
-                let root = cx.update(|cx| single_local_root(&project, cx));
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let root = cx.update(|cx| single_workspace_root(&project, cx));
                 if let Some(root) = root {
-                    match cx.update(|cx| start_server(root, cx)) {
+                    match cx.update(|cx| start_server(&project, root, cx)) {
                         Ok(()) => break,
                         Err(error) => log::warn!("agent thread api: {error:#}"),
                     }
@@ -220,8 +224,12 @@ mod server {
 
     enum BoundEndpoint {
         #[cfg(unix)]
-        Unix { listener: UnixListener },
-        Tcp { listener: TcpListener },
+        Unix {
+            listener: UnixListener,
+        },
+        Tcp {
+            listener: TcpListener,
+        },
     }
 
     impl BoundEndpoint {
@@ -261,17 +269,29 @@ mod server {
         }
     }
 
-    fn start_server(workspace_root: PathBuf, cx: &mut App) -> Result<()> {
-        let workspace_root = fs::canonicalize(&workspace_root)
-            .with_context(|| format!("resolve workspace {}", workspace_root.display()))?;
+    fn start_server(project: &Entity<Project>, root: PathBuf, cx: &mut App) -> Result<()> {
+        let is_local = project.read(cx).is_local();
+        let workspace_root = if is_local {
+            // Plain std canonicalize hands back a verbatim `\\?\C:\...` path on
+            // Windows, which never compares equal to Worktree::abs_path().
+            let canonical = fs::canonicalize(&root)
+                .with_context(|| format!("resolve workspace {}", root.display()))?;
+            util::paths::SanitizedPath::new(&canonical).to_path_buf()
+        } else {
+            root
+        };
         if SERVERS.with(|servers| servers.borrow().contains_key(&workspace_root)) {
             return Ok(());
         }
         let settings = AgentSettings::get_global(cx).thread_api.clone();
-        let discovery_path = settings
-            .discovery_path
-            .clone()
-            .unwrap_or_else(|| default_discovery_path(&workspace_root));
+        let discovery_path = match settings.discovery_path.clone() {
+            Some(path) => path,
+            None => discovery_path_for(
+                &workspace_root,
+                is_local,
+                wsl_distro(project, cx).as_deref(),
+            )?,
+        };
 
         // Windows always uses TCP (loopback by default). On Unix, setting
         // `bind_address` opts into TCP instead of the default Unix socket.
@@ -352,11 +372,15 @@ mod server {
             if let Some(socket_path) = &socket_path {
                 let _ = fs::remove_file(socket_path);
             }
-            return Err(anyhow!("could not start agent thread api listener: {error}"));
+            return Err(anyhow!(
+                "could not start agent thread api listener: {error}"
+            ));
         }
 
         SERVERS.with(|servers| {
-            servers.borrow_mut().insert(workspace_root.clone(), state.clone());
+            servers
+                .borrow_mut()
+                .insert(workspace_root.clone(), state.clone());
         });
 
         cx.spawn(async move |cx| {
@@ -373,7 +397,8 @@ mod server {
     #[cfg(unix)]
     fn bind_unix_listener(socket_path: &Path) -> Result<UnixListener> {
         if let Some(parent) = socket_path.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("create socket directory {}", parent.display()))?;
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create socket directory {}", parent.display()))?;
         }
         if fs::symlink_metadata(socket_path).is_ok() {
             let stale = UnixStream::connect(socket_path)
@@ -402,7 +427,8 @@ mod server {
         fs::write(&temporary, bytes).with_context(|| format!("write {}", temporary.display()))?;
         #[cfg(unix)]
         fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
-        fs::rename(&temporary, path).with_context(|| format!("publish discovery file {}", path.display()))?;
+        fs::rename(&temporary, path)
+            .with_context(|| format!("publish discovery file {}", path.display()))?;
         Ok(())
     }
 
@@ -419,10 +445,40 @@ mod server {
         ))
     }
 
-    fn default_discovery_path(workspace_root: &Path) -> PathBuf {
-        workspace_root
+    fn discovery_path_for(
+        workspace_root: &Path,
+        is_local: bool,
+        wsl_distro: Option<&str>,
+    ) -> Result<PathBuf> {
+        if is_local {
+            return Ok(workspace_root
+                .join(".zed")
+                .join(agent_thread_api::DISCOVERY_FILE_NAME));
+        }
+        // Zed on Windows owns the workspace whose files live in WSL. The client
+        // reads the discovery file over the 9p share, so map the remote path to
+        // its UNC equivalent instead of writing `C:\home\...`.
+        let Some(distro) = wsl_distro else {
+            bail!("remote workspace requires agent.thread_api.discovery_path");
+        };
+        let mut path = PathBuf::from(format!(r"\\wsl.localhost\{distro}"));
+        for component in workspace_root.components() {
+            if let std::path::Component::Normal(part) = component {
+                path.push(part);
+            }
+        }
+        Ok(path
             .join(".zed")
-            .join(agent_thread_api::DISCOVERY_FILE_NAME)
+            .join(agent_thread_api::DISCOVERY_FILE_NAME))
+    }
+
+    fn wsl_distro(project: &Entity<Project>, cx: &App) -> Option<String> {
+        let remote_client = project.read(cx).remote_client()?;
+        let remote_client = remote_client.read(cx);
+        match remote_client.connection_options() {
+            remote::RemoteConnectionOptions::Wsl(options) => Some(options.distro_name.clone()),
+            _ => None,
+        }
     }
 
     #[cfg(unix)]
@@ -435,7 +491,10 @@ mod server {
         hash
     }
 
-    fn handle_stream(mut stream: ApiStream, sender: &async_channel::Sender<ApiCommand>) -> Result<()> {
+    fn handle_stream(
+        mut stream: ApiStream,
+        sender: &async_channel::Sender<ApiCommand>,
+    ) -> Result<()> {
         stream.set_read_timeout(Some(MAX_REQUEST_TIMEOUT))?;
         stream.set_write_timeout(Some(MAX_REQUEST_TIMEOUT))?;
 
@@ -453,7 +512,9 @@ mod server {
                     }) {
                         Ok(()) => response_receiver
                             .recv_timeout(MAX_REQUEST_TIMEOUT)
-                            .unwrap_or_else(|_| ApiResponse::error_code(request_id, "INSTANCE_UNAVAILABLE")),
+                            .unwrap_or_else(|_| {
+                                ApiResponse::error_code(request_id, "INSTANCE_UNAVAILABLE")
+                            }),
                         Err(async_channel::TrySendError::Full(_)) => {
                             ApiResponse::error_code(request_id, "RATE_LIMITED")
                         }
@@ -507,7 +568,9 @@ mod server {
         }
     }
 
-    fn parse_params<T: DeserializeOwned>(request: &ApiRequest) -> std::result::Result<T, ApiResponse> {
+    fn parse_params<T: DeserializeOwned>(
+        request: &ApiRequest,
+    ) -> std::result::Result<T, ApiResponse> {
         serde_json::from_value(request.params.clone())
             .map_err(|_| ApiResponse::error_code(&request.request_id, "INVALID_REQUEST"))
     }
@@ -560,7 +623,8 @@ mod server {
         };
         let last_sequence = state.events.borrow().last_sequence;
         if let Some(thread) = find_live_thread(&state.workspace_root, &params.thread_id, cx) {
-            let metadata = find_metadata(&state.workspace_root, Some(&thread), &params.thread_id, cx);
+            let metadata =
+                find_metadata(&state.workspace_root, Some(&thread), &params.thread_id, cx);
             let info = live_thread_info(&thread, metadata.as_ref(), state, cx);
             return ApiResponse::success(
                 &request.request_id,
@@ -671,7 +735,11 @@ mod server {
             return ApiResponse::error_code(&request.request_id, "INSTANCE_UNAVAILABLE");
         };
         let public_id = thread_id.to_key_string();
-        if !state.announced_threads.borrow_mut().insert(public_id.clone()) {
+        if !state
+            .announced_threads
+            .borrow_mut()
+            .insert(public_id.clone())
+        {
             // Already announced; no duplicate event.
         } else {
             record_event(
@@ -715,7 +783,11 @@ mod server {
                 .is_some_and(|metadata| metadata.archived);
             return ApiResponse::error_code(
                 &request.request_id,
-                if archived { "THREAD_ARCHIVED" } else { "THREAD_UNAVAILABLE" },
+                if archived {
+                    "THREAD_ARCHIVED"
+                } else {
+                    "THREAD_UNAVAILABLE"
+                },
             );
         };
         let can_send_now = {
@@ -790,7 +862,8 @@ mod server {
             Ok(params) => params,
             Err(response) => return response,
         };
-        let Some(metadata) = find_metadata(&state.workspace_root, None, &params.thread_id, cx) else {
+        let Some(metadata) = find_metadata(&state.workspace_root, None, &params.thread_id, cx)
+        else {
             return ApiResponse::error_code(&request.request_id, "THREAD_NOT_FOUND");
         };
         let thread_id = metadata.thread_id.to_key_string();
@@ -818,9 +891,7 @@ mod server {
         let last_sequence = log.last_sequence;
         let mut resync_required = after_sequence > last_sequence;
         if let Some(first) = log.records.front() {
-            if after_sequence.saturating_add(1)
-                < first["sequence"].as_u64().unwrap_or(0)
-            {
+            if after_sequence.saturating_add(1) < first["sequence"].as_u64().unwrap_or(0) {
                 resync_required = true;
             }
         }
@@ -835,9 +906,10 @@ mod server {
                         .is_some_and(|sequence| sequence > after_sequence)
                 })
                 .filter(|record| {
-                    params.thread_id.as_deref().is_none_or(|thread_id| {
-                        record["thread_id"].as_str() == Some(thread_id)
-                    })
+                    params
+                        .thread_id
+                        .as_deref()
+                        .is_none_or(|thread_id| record["thread_id"].as_str() == Some(thread_id))
                 })
                 .take(limit)
                 .cloned()
@@ -862,30 +934,35 @@ mod server {
             if !state.subscriptions.borrow().contains_key(&live.thread_id) {
                 let event_state = state.clone();
                 let event_thread_id = live.thread_id.clone();
-                let subscription = cx.subscribe(&live.thread, move |thread, event: &AcpThreadEvent, cx| {
-                    let Some((kind, stop_reason)) = event_summary(event) else {
-                        return;
-                    };
-                    let thread = thread.read(cx);
-                    let state_value = thread_state_from_thread(thread);
-                    let mut record = json!({
-                        "kind": kind,
-                        "thread_id": event_thread_id,
-                        "state": state_value.as_str(),
-                        "turn_id": thread.current_turn_id(),
-                        "timestamp_ms": now_ms(),
+                let subscription =
+                    cx.subscribe(&live.thread, move |thread, event: &AcpThreadEvent, cx| {
+                        let Some((kind, stop_reason)) = event_summary(event) else {
+                            return;
+                        };
+                        let thread = thread.read(cx);
+                        let state_value = thread_state_from_thread(thread);
+                        let mut record = json!({
+                            "kind": kind,
+                            "thread_id": event_thread_id,
+                            "state": state_value.as_str(),
+                            "turn_id": thread.current_turn_id(),
+                            "timestamp_ms": now_ms(),
+                        });
+                        if let Some(stop_reason) = stop_reason {
+                            record["stop_reason"] = json!(stop_reason);
+                        }
+                        record_event(&event_state, record);
                     });
-                    if let Some(stop_reason) = stop_reason {
-                        record["stop_reason"] = json!(stop_reason);
-                    }
-                    record_event(&event_state, record);
-                });
                 state
                     .subscriptions
                     .borrow_mut()
                     .insert(live.thread_id.clone(), subscription);
             }
-            if state.announced_threads.borrow_mut().insert(live.thread_id.clone()) {
+            if state
+                .announced_threads
+                .borrow_mut()
+                .insert(live.thread_id.clone())
+            {
                 record_event(
                     state,
                     json!({
@@ -911,7 +988,9 @@ mod server {
                     Some(acp_v2::StopReason::EndTurn) => ("turn.completed", "end_turn"),
                     Some(acp_v2::StopReason::Cancelled) => ("turn.cancelled", "cancelled"),
                     Some(acp_v2::StopReason::MaxTokens) => ("turn.completed", "max_tokens"),
-                    Some(acp_v2::StopReason::MaxTurnRequests) => ("turn.completed", "max_turn_requests"),
+                    Some(acp_v2::StopReason::MaxTurnRequests) => {
+                        ("turn.completed", "max_turn_requests")
+                    }
                     Some(acp_v2::StopReason::Refusal) => ("turn.failed", "refusal"),
                     Some(acp_v2::StopReason::Error(_)) => ("turn.failed", "error"),
                     Some(_) => ("turn.completed", "other"),
@@ -955,7 +1034,8 @@ mod server {
 
     fn find_live_thread(workspace_root: &Path, thread_id: &str, cx: &App) -> Option<LiveThread> {
         live_threads(workspace_root, cx).into_iter().find(|live| {
-            live.thread_id == thread_id || live.thread.read(cx).session_id().to_string() == thread_id
+            live.thread_id == thread_id
+                || live.thread.read(cx).session_id().to_string() == thread_id
         })
     }
 
@@ -993,15 +1073,13 @@ mod server {
             .workspaces()
             .filter_map(|workspace| workspace.upgrade())
             .find(|workspace| {
-                single_local_root(workspace.read(cx).project(), cx).as_deref() == Some(workspace_root)
+                single_workspace_root(workspace.read(cx).project(), cx).as_deref()
+                    == Some(workspace_root)
             })
     }
 
-    fn single_local_root(project: &Entity<Project>, cx: &App) -> Option<PathBuf> {
+    fn single_workspace_root(project: &Entity<Project>, cx: &App) -> Option<PathBuf> {
         let project = project.read(cx);
-        if !project.is_local() {
-            return None;
-        }
         let mut roots = project.visible_worktrees(cx);
         let root = roots.next()?.read(cx).abs_path();
         roots.next().is_none().then(|| root.to_path_buf())
@@ -1058,7 +1136,10 @@ mod server {
     fn closed_thread_info(metadata: &ThreadMetadata, last_sequence: u64) -> ThreadInfo {
         ThreadInfo {
             thread_id: metadata.thread_id.to_key_string(),
-            session_id: metadata.session_id.as_ref().map(|session_id| session_id.to_string()),
+            session_id: metadata
+                .session_id
+                .as_ref()
+                .map(|session_id| session_id.to_string()),
             title: metadata.title().map(|title| title.to_string()),
             state: ThreadState::Closed,
             turn_id: None,
