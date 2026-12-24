@@ -864,17 +864,15 @@ mod server {
         let state = state.clone();
         cx.spawn(async move |cx| {
             let deadline = Instant::now() + Duration::from_secs(2);
-            let mut turn_id = None;
-            loop {
+            let turn_id = loop {
                 let current = cx.update(|cx| thread.read(cx).current_turn_id());
                 if current.is_some() || Instant::now() >= deadline {
-                    turn_id = current;
-                    break;
+                    break current;
                 }
                 cx.background_executor()
                     .timer(Duration::from_millis(10))
                     .await;
-            }
+            };
             let mut response = response;
             if let Some(turn_id) = turn_id {
                 response["turn_id"] = json!(turn_id);
