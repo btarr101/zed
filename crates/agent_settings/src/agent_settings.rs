@@ -3,7 +3,7 @@ mod user_agents_md;
 
 use std::cmp::Ordering::{Equal, Greater, Less};
 use std::fmt;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use anyhow::Context as _;
@@ -240,6 +240,7 @@ pub struct AgentSettings {
     pub single_file_review: bool,
     pub model_parameters: Vec<LanguageModelParameters>,
     pub auto_compact: AutoCompactSettings,
+    pub thread_api: AgentThreadApiSettings,
     pub enable_feedback: bool,
     pub expand_edit_card: bool,
     pub expand_terminal_card: bool,
@@ -261,6 +262,13 @@ pub struct ThreadsSidebarSettings {
     pub auto_open: bool,
     pub position: SidebarDockPosition,
     pub default_width: Pixels,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AgentThreadApiSettings {
+    pub enabled: bool,
+    pub socket_path: Option<PathBuf>,
+    pub discovery_path: Option<PathBuf>,
 }
 
 impl AgentSettings {
@@ -822,6 +830,20 @@ impl Settings for AgentSettings {
                 AutoCompactSettings {
                     enabled: auto_compact.enabled.unwrap(),
                     threshold,
+                }
+            },
+            thread_api: {
+                let thread_api = agent.thread_api.unwrap_or_default();
+                let path_setting = |value: Option<String>| {
+                    value
+                        .map(|path| path.trim().to_string())
+                        .filter(|path| !path.is_empty())
+                        .map(PathBuf::from)
+                };
+                AgentThreadApiSettings {
+                    enabled: thread_api.enabled.unwrap_or(false),
+                    socket_path: path_setting(thread_api.socket_path),
+                    discovery_path: path_setting(thread_api.discovery_path),
                 }
             },
             enable_feedback: agent.enable_feedback.unwrap(),

@@ -4639,6 +4639,16 @@ impl AcpThread {
         self.set_work_dirs(work_dirs, cx);
     }
 
+    /// Identifier of the active turn, if any. Prompts may be reported as a
+    /// foreground generation instead of owning a local `running_turn`.
+    pub fn current_turn_id(&self) -> Option<u64> {
+        if let Some(turn) = &self.running_turn {
+            return Some(u64::from(turn.id));
+        }
+        (self.uses_reported_activity() && self.foreground_activity().is_active())
+            .then(|| self.activity.generation())
+    }
+
     pub fn status(&self) -> ThreadStatus {
         match self.foreground_activity() {
             ForegroundActivity::Unconfirmed | ForegroundActivity::Unknown => {

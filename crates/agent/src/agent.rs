@@ -9,6 +9,7 @@ mod templates;
 #[cfg(test)]
 mod tests;
 mod thread;
+mod thread_alias;
 mod thread_store;
 mod tool_permissions;
 mod tools;
@@ -27,6 +28,7 @@ pub use sandboxing::{
 pub use shell_command_parser::extract_commands;
 pub use templates::*;
 pub use thread::*;
+pub use thread_alias::*;
 pub use thread_store::*;
 pub use tool_permissions::*;
 pub use tools::*;

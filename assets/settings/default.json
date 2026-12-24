@@ -1190,6 +1190,12 @@
     "enabled": true,
     // Whether to show the agent panel button in the status bar.
     "button": true,
+    // Generic local Agent Thread API (Unix socket, opt-in, disabled by default).
+    "thread_api": {
+      "enabled": false,
+      "socket_path": "",
+      "discovery_path": "",
+    },
     // Where to dock the agent panel. Can be 'left', 'right' or 'bottom'.
     "dock": "left",
     // Whether the agent panel should use flexible (proportional) sizing when docked

@@ -6237,6 +6237,24 @@ impl ToolCallEventStream {
         &self.tool_use_id
     }
 
+    /// The session id of the thread that owns this tool call, when available.
+    pub fn session_id(&self, cx: &App) -> Option<acp_v2::SessionId> {
+        self.thread
+            .as_ref()?
+            .upgrade()
+            .map(|thread| thread.read(cx).id().clone())
+    }
+
+    /// The stable public thread id for the owning thread, falling back to the
+    /// session id when no alias has been registered yet.
+    pub fn public_thread_id(&self, cx: &App) -> Option<String> {
+        let session_id = self.session_id(cx)?;
+        Some(
+            crate::public_thread_id_for_session(&session_id.to_string())
+                .unwrap_or_else(|| session_id.to_string()),
+        )
+    }
+
     /// The ACP-facing id for this tool call (see [`scoped_tool_call_id`]).
     pub fn tool_call_id(&self) -> &acp_v2::ToolCallId {
         &self.tool_call_id

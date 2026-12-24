@@ -216,6 +216,20 @@ pub struct AutoCompactSettingsContent {
 
 #[with_fallible_options]
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, Default)]
+pub struct AgentThreadApiSettingsContent {
+    /// Whether to expose the generic local Agent Thread API.
+    ///
+    /// Default: false
+    pub enabled: Option<bool>,
+    /// Optional explicit Unix socket path for the local Agent Thread API.
+    pub socket_path: Option<String>,
+    /// Optional explicit discovery file path. Defaults to
+    /// `<workspace>/.zed/agent-thread-api.json`.
+    pub discovery_path: Option<String>,
+}
+
+#[with_fallible_options]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, Default)]
 pub struct AgentSettingsContent {
     /// Whether the Agent is enabled.
     ///
@@ -341,6 +355,8 @@ pub struct AgentSettingsContent {
     /// earlier messages to free up room in the model's context window once the
     /// context grows too large.
     pub auto_compact: Option<AutoCompactSettingsContent>,
+    /// Settings for the generic local Agent Thread API.
+    pub thread_api: Option<AgentThreadApiSettingsContent>,
     /// Whether to show thumb buttons for feedback in the agent panel.
     ///
     /// Default: true

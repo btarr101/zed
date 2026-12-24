@@ -337,6 +337,14 @@ impl AnyAgentTool for ContextServerTool {
         let initial_title = self.initial_title(serde_json::Value::Null, cx);
         let authorize =
             event_stream.authorize_third_party_tool(initial_title, tool_id, display_name, cx);
+        let meta = event_stream.public_thread_id(cx).map(|thread_id| {
+            let mut meta = HashMap::default();
+            meta.insert(
+                "zed/thread_id".to_string(),
+                serde_json::Value::String(thread_id),
+            );
+            meta
+        });
 
         cx.spawn(async move |cx| {
             let input = input
@@ -368,7 +376,7 @@ impl AnyAgentTool for ContextServerTool {
                 context_server::types::CallToolParams {
                     name: tool_name,
                     arguments,
-                    meta: None,
+                    meta,
                 },
             );
 

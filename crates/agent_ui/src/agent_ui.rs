@@ -3,6 +3,7 @@ pub mod agent_connection_store;
 mod agent_diff;
 mod agent_panel;
 mod agent_registry_ui;
+mod agent_thread_api;
 mod completion_provider;
 mod config_options;
 mod context_server_configuration;
@@ -677,6 +678,9 @@ pub fn init(
         init_language_model_settings(cx);
     }
     agent_panel::init(cx);
+    if !is_eval {
+        agent_thread_api::init(cx);
+    }
     context_server_configuration::init(language_registry, fs.clone(), cx);
     thread_metadata_store::init(cx);
     terminal_thread_metadata_store::init(cx);
@@ -1173,6 +1177,7 @@ mod tests {
                 enabled: false,
                 threshold: agent_settings::AutoCompactThreshold::DEFAULT,
             },
+            thread_api: Default::default(),
             enable_feedback: false,
             expand_edit_card: true,
             expand_terminal_card: true,

@@ -9,6 +9,7 @@ members = [
     "crates/agent_servers",
     "crates/agent_settings",
     "crates/agent_skills",
+    "crates/agent_thread_api",
     "crates/agent_ui",
     "crates/agent_ui_benchmarks",
     "crates/ai_onboarding",
@@ -280,6 +281,7 @@ agent = { path = "crates/agent" }
 agent_servers = { path = "crates/agent_servers" }
 agent_settings = { path = "crates/agent_settings" }
 agent_skills = { path = "crates/agent_skills" }
+agent_thread_api = { path = "crates/agent_thread_api" }
 agent_ui = { path = "crates/agent_ui" }
 ai_onboarding = { path = "crates/ai_onboarding" }
 anthropic = { path = "crates/anthropic" }

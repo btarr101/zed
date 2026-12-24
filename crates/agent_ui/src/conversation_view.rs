@@ -1256,6 +1256,12 @@ impl ConversationView {
         }
 
         self.server_state = state;
+        if let ServerState::Connected(connected) = &self.server_state {
+            let thread_id = self.thread_id.to_key_string();
+            for session_id in connected.threads.keys() {
+                agent::register_thread_alias(session_id.to_string(), thread_id.clone());
+            }
+        }
         cx.emit(StateChange);
         cx.emit(AcpServerViewEvent::ActiveThreadChanged);
         if matches!(&self.server_state, ServerState::Connected(_)) {
