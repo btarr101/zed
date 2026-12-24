@@ -2,6 +2,8 @@
 
 Zed-side generic local Agent Thread API protocol. Roost-agnostic and UI-agnostic; the host adapter lives in `crates/agent_ui/src/agent_thread_api.rs`.
 
+See [API.md](API.md) for the full wire protocol, method payloads, event shapes, discovery file schema, and a client example.
+
 ## Surface
 
 - Transport: newline-delimited JSON request/response over a Unix domain socket on Unix by default, or loopback TCP on Windows (`agent.thread_api.bind_address` defaults to `127.0.0.1:0`). On Unix, setting `bind_address` opts into TCP instead, which also allows WSL clients to reach a Zed instance running on the Windows host.
@@ -12,16 +14,16 @@ Zed-side generic local Agent Thread API protocol. Roost-agnostic and UI-agnostic
 
 ## Methods
 
-| Method              | Params                                                     | Purpose                                                                                                                        |
-| ------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `instance.info`     | `{}`                                                       | Protocol version, instance/epoch ids, workspace, capabilities                                                                  |
-| `threads.list`      | `{}`                                                       | Live and persisted threads for the workspace with state and last event sequence                                                |
-| `threads.get`       | `{thread_id}`                                              | One thread's current state (live or closed)                                                                                    |
-| `threads.create`    | `{title?, agent?, model?, instructions?, initial_prompt?}` | Create a native Zed Agent thread; `initial_prompt` is auto-submitted                                                           |
-| `threads.prompt`    | `{thread_id, text}`                                        | Submit a prompt; returns `accepted` or `queued` (busy agents queue rather than concurrent prompts). Idempotent per request id. |
-| `threads.interrupt` | `{thread_id}`                                              | Request cancellation of the active turn                                                                                        |
-| `threads.archive`   | `{thread_id}`                                              | Archive the thread metadata (never deletes the transcript)                                                                     |
-| `events.subscribe`  | `{after_sequence?, thread_id?, limit?}`                    | Pull ordered thread events after a cursor; response carries `resync_required` on cursor gaps                                   |
+| Method              | Params                                                     | Purpose                                                                                                                                                     |
+| ------------------- | ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `instance.info`     | `{}`                                                       | Protocol version, instance/epoch ids, workspace, capabilities                                                                                               |
+| `threads.list`      | `{}`                                                       | Live and persisted threads for the workspace with state and last event sequence                                                                             |
+| `threads.get`       | `{thread_id}`                                              | One thread's current state (live or closed)                                                                                                                 |
+| `threads.create`    | `{title?, agent?, model?, instructions?, initial_prompt?}` | Create a native Zed Agent thread; `initial_prompt` is auto-submitted                                                                                        |
+| `threads.prompt`    | `{thread_id, text}`                                        | Submit a prompt; returns `accepted` (with the started `turn_id`) or `queued` (busy agents queue rather than concurrent prompts). Idempotent per request id. |
+| `threads.interrupt` | `{thread_id}`                                              | Request cancellation of the active turn                                                                                                                     |
+| `threads.archive`   | `{thread_id}`                                              | Archive the thread metadata (never deletes the transcript)                                                                                                  |
+| `events.subscribe`  | `{after_sequence?, thread_id?, limit?}`                    | Pull ordered thread events after a cursor; response carries `resync_required` on cursor gaps                                                                |
 
 Requests are `{version, token, request_id, method, params}`; responses are `{version, request_id, result? , error?}` with `error: {code, message}`.
 

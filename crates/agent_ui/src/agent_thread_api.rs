@@ -15,7 +15,7 @@ mod server {
         path::{Path, PathBuf},
         rc::Rc,
         sync::mpsc,
-        time::{Duration, SystemTime, UNIX_EPOCH},
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
 
     #[cfg(unix)]
@@ -385,9 +385,12 @@ mod server {
 
         cx.spawn(async move |cx| {
             while let Ok(command) = receiver.recv().await {
+                let responder = command.response;
                 let request = command.request;
-                let response = cx.update(|cx| handle_request(request, &state, cx));
-                let _ = command.response.send(response);
+                let response = cx.update(|cx| handle_request(request, &state, &responder, cx));
+                if let Some(response) = response {
+                    let _ = responder.send(response);
+                }
             }
         })
         .detach();
@@ -531,12 +534,17 @@ mod server {
         Ok(())
     }
 
-    fn handle_request(request: ApiRequest, state: &Rc<ApiState>, cx: &mut App) -> ApiResponse {
+    fn handle_request(
+        request: ApiRequest,
+        state: &Rc<ApiState>,
+        responder: &mpsc::Sender<ApiResponse>,
+        cx: &mut App,
+    ) -> Option<ApiResponse> {
         if request.token != state.token {
-            return ApiResponse::error_code(&request.request_id, "UNAUTHORIZED");
+            return Some(ApiResponse::error_code(&request.request_id, "UNAUTHORIZED"));
         }
         ensure_threads_subscribed(state, cx);
-        match request.method.as_str() {
+        let response = match request.method.as_str() {
             methods::INSTANCE_INFO => ApiResponse::success(
                 &request.request_id,
                 json!({
@@ -560,12 +568,15 @@ mod server {
             methods::THREADS_LIST => list_threads(&request, state, cx),
             methods::THREADS_GET => get_thread(&request, state, cx),
             methods::THREADS_CREATE => create_thread(&request, state, cx),
-            methods::THREADS_PROMPT => prompt_thread(&request, state, cx),
+            methods::THREADS_PROMPT => {
+                return prompt_thread(&request, state, responder.clone(), cx);
+            }
             methods::THREADS_INTERRUPT => interrupt_thread(&request, state, cx),
             methods::THREADS_ARCHIVE => archive_thread(&request, state, cx),
             methods::EVENTS_SUBSCRIBE => subscribe_events(&request, state),
             _ => ApiResponse::error_code(&request.request_id, "UNSUPPORTED_CAPABILITY"),
-        }
+        };
+        Some(response)
     }
 
     fn parse_params<T: DeserializeOwned>(
@@ -758,37 +769,51 @@ mod server {
         )
     }
 
-    fn prompt_thread(request: &ApiRequest, state: &Rc<ApiState>, cx: &mut App) -> ApiResponse {
+    fn prompt_thread(
+        request: &ApiRequest,
+        state: &Rc<ApiState>,
+        responder: mpsc::Sender<ApiResponse>,
+        cx: &mut App,
+    ) -> Option<ApiResponse> {
         let params: PromptParams = match parse_params(request) {
             Ok(params) => params,
-            Err(response) => return response,
+            Err(response) => return Some(response),
         };
         let text = params.text.trim();
         if text.is_empty() || text.len() > MAX_PROMPT_BYTES {
-            return ApiResponse::error_code(&request.request_id, "INVALID_REQUEST");
+            return Some(ApiResponse::error_code(
+                &request.request_id,
+                "INVALID_REQUEST",
+            ));
         }
 
         if let Some(record) = state.submissions.borrow().records.get(&request.request_id) {
             if record.params != request.params {
-                return ApiResponse::error_code(&request.request_id, "REQUEST_CONFLICT");
+                return Some(ApiResponse::error_code(
+                    &request.request_id,
+                    "REQUEST_CONFLICT",
+                ));
             }
-            return ApiResponse::success(&request.request_id, record.response.clone());
+            return Some(ApiResponse::success(
+                &request.request_id,
+                record.response.clone(),
+            ));
         }
         if state.submissions.borrow().records.len() >= MAX_PROMPT_LEDGER {
-            return ApiResponse::error_code(&request.request_id, "RATE_LIMITED");
+            return Some(ApiResponse::error_code(&request.request_id, "RATE_LIMITED"));
         }
 
         let Some(live) = find_live_thread(&state.workspace_root, &params.thread_id, cx) else {
             let archived = find_metadata(&state.workspace_root, None, &params.thread_id, cx)
                 .is_some_and(|metadata| metadata.archived);
-            return ApiResponse::error_code(
+            return Some(ApiResponse::error_code(
                 &request.request_id,
                 if archived {
                     "THREAD_ARCHIVED"
                 } else {
                     "THREAD_UNAVAILABLE"
                 },
-            );
+            ));
         };
         let can_send_now = {
             let thread = live.thread.read(cx);
@@ -813,7 +838,10 @@ mod server {
             })
         });
         if sent.is_none() {
-            return ApiResponse::error_code(&request.request_id, "INSTANCE_UNAVAILABLE");
+            return Some(ApiResponse::error_code(
+                &request.request_id,
+                "INSTANCE_UNAVAILABLE",
+            ));
         }
 
         let outcome = if can_send_now { "accepted" } else { "queued" };
@@ -823,23 +851,58 @@ mod server {
             "queued": !can_send_now,
             "turn_id": live.thread.read(cx).current_turn_id(),
         });
-        {
-            let mut ledger = state.submissions.borrow_mut();
-            ledger.records.insert(
-                request.request_id.clone(),
-                PromptRecord {
-                    params: request.params.clone(),
-                    response: response.clone(),
-                },
-            );
-            ledger.order.push_back(request.request_id.clone());
-            while ledger.order.len() > MAX_PROMPT_LEDGER {
-                if let Some(oldest) = ledger.order.pop_front() {
-                    ledger.records.remove(&oldest);
+        record_prompt_submission(state, request, &response);
+
+        if !can_send_now {
+            return Some(ApiResponse::success(&request.request_id, response));
+        }
+
+        // send_content() starts the turn on the next executor tick, so the id
+        // isn't readable yet. Wait for it instead of handing back null.
+        let request_id = request.request_id.clone();
+        let thread = live.thread.clone();
+        let state = state.clone();
+        cx.spawn(async move |cx| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut turn_id = None;
+            loop {
+                let current = cx.update(|cx| thread.read(cx).current_turn_id());
+                if current.is_some() || Instant::now() >= deadline {
+                    turn_id = current;
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(10))
+                    .await;
+            }
+            let mut response = response;
+            if let Some(turn_id) = turn_id {
+                response["turn_id"] = json!(turn_id);
+                if let Some(record) = state.submissions.borrow_mut().records.get_mut(&request_id) {
+                    record.response = response.clone();
                 }
             }
+            let _ = responder.send(ApiResponse::success(request_id, response));
+        })
+        .detach();
+        None
+    }
+
+    fn record_prompt_submission(state: &Rc<ApiState>, request: &ApiRequest, response: &Value) {
+        let mut ledger = state.submissions.borrow_mut();
+        ledger.records.insert(
+            request.request_id.clone(),
+            PromptRecord {
+                params: request.params.clone(),
+                response: response.clone(),
+            },
+        );
+        ledger.order.push_back(request.request_id.clone());
+        while ledger.order.len() > MAX_PROMPT_LEDGER {
+            if let Some(oldest) = ledger.order.pop_front() {
+                ledger.records.remove(&oldest);
+            }
         }
-        ApiResponse::success(&request.request_id, response)
     }
 
     fn interrupt_thread(request: &ApiRequest, state: &ApiState, cx: &mut App) -> ApiResponse {
