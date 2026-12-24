@@ -1753,6 +1753,7 @@ impl Thread {
                 cancellation_rx,
                 self.sandbox_grants.clone(),
                 Some(cx.weak_entity()),
+                Some(self.id.clone()),
             );
             tool.replay(input, output, tool_event_stream, cx).log_err();
         }
@@ -4093,6 +4094,7 @@ impl Thread {
             cancellation_rx,
             self.sandbox_grants.clone(),
             Some(cx.weak_entity()),
+            Some(self.id.clone()),
         );
         tool_event_stream.update_fields(|update| update.status(acp_v2::ToolCallStatus::InProgress));
         let supports_images = self.model().is_some_and(|model| model.supports_images());
@@ -6103,6 +6105,9 @@ pub struct ToolCallEventStream {
     /// sandbox grant is recorded so it survives reopening. `None` in tests and
     /// for streams not tied to a live thread.
     thread: Option<WeakEntity<Thread>>,
+    /// Captured at construction so tool startup can read the session id without
+    /// re-borrowing the owning thread entity.
+    thread_session_id: Option<acp_v2::SessionId>,
 }
 
 impl ToolCallEventStream {
@@ -6134,6 +6139,7 @@ impl ToolCallEventStream {
             cancellation_rx,
             sandbox_grants,
             None,
+            None,
         );
 
         (stream, ToolCallEventStreamReceiver(events_rx))
@@ -6154,6 +6160,7 @@ impl ToolCallEventStream {
             None,
             cancellation_rx,
             Rc::new(RefCell::new(ThreadSandboxGrants::default())),
+            None,
             None,
         );
 
@@ -6178,6 +6185,7 @@ impl ToolCallEventStream {
         cancellation_rx: watch::Receiver<bool>,
         sandbox_grants: Rc<RefCell<ThreadSandboxGrants>>,
         thread: Option<WeakEntity<Thread>>,
+        thread_session_id: Option<acp_v2::SessionId>,
     ) -> Self {
         Self {
             tool_use_id,
@@ -6187,6 +6195,7 @@ impl ToolCallEventStream {
             cancellation_rx,
             sandbox_grants,
             thread,
+            thread_session_id,
         }
     }
 
@@ -6238,11 +6247,8 @@ impl ToolCallEventStream {
     }
 
     /// The session id of the thread that owns this tool call, when available.
-    pub fn session_id(&self, cx: &App) -> Option<acp_v2::SessionId> {
-        self.thread
-            .as_ref()?
-            .upgrade()
-            .map(|thread| thread.read(cx).id().clone())
+    pub fn session_id(&self, _cx: &App) -> Option<acp_v2::SessionId> {
+        self.thread_session_id.clone()
     }
 
     /// The stable public thread id for the owning thread, falling back to the
@@ -7447,6 +7453,7 @@ mod tests {
             None,
             cancellation_rx,
             Rc::default(),
+            None,
             None,
         );
         let authorize = cx.update(|cx| {
