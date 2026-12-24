@@ -110,13 +110,26 @@ impl ApiRequest {
     }
 }
 
-/// Discovery record written by Zed for local clients. The file and socket are
-/// private to the current user; the token is still required on every request.
+/// Transport used by the local Agent Thread API listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Transport {
+    UnixSocket,
+    Tcp,
+}
+
+/// Discovery record written by Zed for local clients. The file is private to
+/// the current user; the token is required on every request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveryFile {
     pub version: u8,
     pub protocol_version: u8,
-    pub socket_path: PathBuf,
+    pub transport: Transport,
+    /// Unix socket path, or a `host:port` TCP endpoint for cross-host clients.
+    pub endpoint: String,
+    /// Present for [`Transport::UnixSocket`] listeners (kept for Unix clients).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket_path: Option<PathBuf>,
     pub token: String,
     pub pid: u32,
     pub instance_id: String,

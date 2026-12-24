@@ -1195,6 +1195,8 @@
       "enabled": false,
       "socket_path": "",
       "discovery_path": "",
+      "bind_address": "",
+      "advertise_host": "",
     },
     // Where to dock the agent panel. Can be 'left', 'right' or 'bottom'.
     "dock": "left",

@@ -1,24 +1,30 @@
 //! Generic local Agent Thread API adapter for Zed.
 //!
 //! This is the Zed-side host for [`agent_thread_api`]. It exposes the existing
-//! native Agent Panel threads over a private local Unix socket and does not know
+//! native Agent Panel threads over a private local transport (a Unix socket on
+//! Unix by default, or TCP when configured or on Windows) and does not know
 //! anything about Roost, roles, notifications, or agent orchestration.
 
-#[cfg(unix)]
-mod unix {
+mod server {
     use std::{
         cell::RefCell,
         collections::{HashMap, HashSet, VecDeque},
         fs,
         io::{BufRead, BufReader, Read, Write},
-        os::unix::{
-            fs::PermissionsExt,
-            net::{UnixListener, UnixStream},
-        },
+        net::{TcpListener, TcpStream},
         path::{Path, PathBuf},
         rc::Rc,
         sync::mpsc,
         time::{Duration, SystemTime, UNIX_EPOCH},
+    };
+
+    #[cfg(unix)]
+    use std::{
+        io::ErrorKind,
+        os::unix::{
+            fs::PermissionsExt,
+            net::{UnixListener, UnixStream},
+        },
     };
 
     use acp_thread::{AcpThread, AcpThreadEvent, ThreadStatus};
@@ -26,7 +32,8 @@ mod unix {
     use agent_settings::AgentSettings;
     use agent_thread_api::{
         ApiRequest, ApiResponse, CreateThreadParams, DiscoveryFile, MAX_EVENT_RECORDS, MAX_REQUEST_BYTES,
-        PROTOCOL_VERSION, PromptParams, SubscribeParams, ThreadIdParams, ThreadInfo, ThreadState, methods,
+        PROTOCOL_VERSION, PromptParams, SubscribeParams, ThreadIdParams, ThreadInfo, ThreadState, Transport,
+        methods,
     };
     use anyhow::{Context as _, Result, anyhow, bail};
     use gpui::{App, Context, Entity, Subscription, Task};
@@ -159,6 +166,101 @@ mod unix {
         view: Entity<ThreadView>,
     }
 
+    enum ApiStream {
+        #[cfg(unix)]
+        Unix(UnixStream),
+        Tcp(TcpStream),
+    }
+
+    impl ApiStream {
+        fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+            match self {
+                #[cfg(unix)]
+                Self::Unix(stream) => stream.set_read_timeout(timeout),
+                Self::Tcp(stream) => stream.set_read_timeout(timeout),
+            }
+        }
+
+        fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+            match self {
+                #[cfg(unix)]
+                Self::Unix(stream) => stream.set_write_timeout(timeout),
+                Self::Tcp(stream) => stream.set_write_timeout(timeout),
+            }
+        }
+    }
+
+    impl Read for ApiStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self {
+                #[cfg(unix)]
+                Self::Unix(stream) => stream.read(buf),
+                Self::Tcp(stream) => stream.read(buf),
+            }
+        }
+    }
+
+    impl Write for ApiStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            match self {
+                #[cfg(unix)]
+                Self::Unix(stream) => stream.write(buf),
+                Self::Tcp(stream) => stream.write(buf),
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            match self {
+                #[cfg(unix)]
+                Self::Unix(stream) => stream.flush(),
+                Self::Tcp(stream) => stream.flush(),
+            }
+        }
+    }
+
+    enum BoundEndpoint {
+        #[cfg(unix)]
+        Unix { listener: UnixListener },
+        Tcp { listener: TcpListener },
+    }
+
+    impl BoundEndpoint {
+        fn spawn_accept_loop(
+            self,
+            sender: async_channel::Sender<ApiCommand>,
+        ) -> std::io::Result<std::thread::JoinHandle<()>> {
+            std::thread::Builder::new()
+                .name("zed-agent-thread-api".into())
+                .spawn(move || {
+                    loop {
+                        let stream = match &self {
+                            #[cfg(unix)]
+                            Self::Unix { listener } => match listener.accept() {
+                                Ok((stream, _)) => ApiStream::Unix(stream),
+                                Err(error) => {
+                                    log::warn!("agent thread api listener stopped: {error}");
+                                    break;
+                                }
+                            },
+                            Self::Tcp { listener } => match listener.accept() {
+                                Ok((stream, _)) => ApiStream::Tcp(stream),
+                                Err(error) => {
+                                    log::warn!("agent thread api listener stopped: {error}");
+                                    break;
+                                }
+                            },
+                        };
+                        let sender = sender.clone();
+                        std::thread::spawn(move || {
+                            if let Err(error) = handle_stream(stream, &sender) {
+                                log::debug!("agent thread api request failed: {error:#}");
+                            }
+                        });
+                    }
+                })
+        }
+    }
+
     fn start_server(workspace_root: PathBuf, cx: &mut App) -> Result<()> {
         let workspace_root = fs::canonicalize(&workspace_root)
             .with_context(|| format!("resolve workspace {}", workspace_root.display()))?;
@@ -166,31 +268,56 @@ mod unix {
             return Ok(());
         }
         let settings = AgentSettings::get_global(cx).thread_api.clone();
-        let socket_path = settings
-            .socket_path
-            .clone()
-            .unwrap_or_else(|| default_socket_path(&workspace_root));
         let discovery_path = settings
             .discovery_path
             .clone()
             .unwrap_or_else(|| default_discovery_path(&workspace_root));
 
-        if let Some(parent) = socket_path.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("create socket directory {}", parent.display()))?;
-        }
-        if fs::symlink_metadata(&socket_path).is_ok() {
-            let stale = UnixStream::connect(&socket_path)
-                .err()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused);
-            if !stale {
-                bail!("socket path {} is already in use", socket_path.display());
+        // Windows always uses TCP (loopback by default). On Unix, setting
+        // `bind_address` opts into TCP instead of the default Unix socket.
+        let tcp_bind_address = match (&settings.bind_address, cfg!(windows)) {
+            (Some(address), _) => Some(address.clone()),
+            (None, true) => Some("127.0.0.1:0".to_string()),
+            (None, false) => None,
+        };
+
+        let (listener, transport, endpoint, socket_path) = if let Some(address) = tcp_bind_address {
+            let listener = TcpListener::bind(&address)
+                .with_context(|| format!("bind agent thread api tcp listener {address}"))?;
+            let local_address = listener
+                .local_addr()
+                .context("read agent thread api local address")?;
+            let endpoint = match settings.advertise_host.as_deref() {
+                Some(host) => format!("{host}:{}", local_address.port()),
+                None => local_address.to_string(),
+            };
+            (
+                BoundEndpoint::Tcp { listener },
+                Transport::Tcp,
+                endpoint,
+                None,
+            )
+        } else {
+            #[cfg(unix)]
+            {
+                let socket_path = settings
+                    .socket_path
+                    .clone()
+                    .unwrap_or_else(|| default_socket_path(&workspace_root));
+                let listener = bind_unix_listener(&socket_path)?;
+                let endpoint = socket_path.to_string_lossy().into_owned();
+                (
+                    BoundEndpoint::Unix { listener },
+                    Transport::UnixSocket,
+                    endpoint,
+                    Some(socket_path),
+                )
             }
-            fs::remove_file(&socket_path).with_context(|| format!("remove stale socket {}", socket_path.display()))?;
-        }
-        let listener = UnixListener::bind(&socket_path)
-            .with_context(|| format!("bind agent thread api socket {}", socket_path.display()))?;
-        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("set socket permissions {}", socket_path.display()))?;
+            #[cfg(not(unix))]
+            {
+                unreachable!("agent thread api always uses TCP on non-Unix platforms")
+            }
+        };
 
         let token = uuid::Uuid::new_v4().simple().to_string();
         let instance_id = uuid::Uuid::new_v4().to_string();
@@ -209,6 +336,8 @@ mod unix {
         let discovery = DiscoveryFile {
             version: 1,
             protocol_version: PROTOCOL_VERSION,
+            transport,
+            endpoint,
             socket_path: socket_path.clone(),
             token,
             pid: std::process::id(),
@@ -218,25 +347,11 @@ mod unix {
         write_discovery_file(&discovery_path, &discovery)?;
 
         let (sender, receiver) = async_channel::bounded::<ApiCommand>(16);
-        let listener_thread = std::thread::Builder::new()
-            .name("zed-agent-thread-api".into())
-            .spawn(move || {
-                for incoming in listener.incoming() {
-                    let Ok(stream) = incoming else {
-                        log::warn!("agent thread api listener stopped");
-                        break;
-                    };
-                    let sender = sender.clone();
-                    std::thread::spawn(move || {
-                        if let Err(error) = handle_stream(stream, &sender) {
-                            log::debug!("agent thread api request failed: {error:#}");
-                        }
-                    });
-                }
-            });
-        if let Err(error) = listener_thread {
-            let _ = fs::remove_file(&socket_path);
+        if let Err(error) = listener.spawn_accept_loop(sender) {
             let _ = fs::remove_file(&discovery_path);
+            if let Some(socket_path) = &socket_path {
+                let _ = fs::remove_file(socket_path);
+            }
             return Err(anyhow!("could not start agent thread api listener: {error}"));
         }
 
@@ -255,6 +370,28 @@ mod unix {
         Ok(())
     }
 
+    #[cfg(unix)]
+    fn bind_unix_listener(socket_path: &Path) -> Result<UnixListener> {
+        if let Some(parent) = socket_path.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("create socket directory {}", parent.display()))?;
+        }
+        if fs::symlink_metadata(socket_path).is_ok() {
+            let stale = UnixStream::connect(socket_path)
+                .err()
+                .is_some_and(|error| error.kind() == ErrorKind::ConnectionRefused);
+            if !stale {
+                bail!("socket path {} is already in use", socket_path.display());
+            }
+            fs::remove_file(socket_path)
+                .with_context(|| format!("remove stale socket {}", socket_path.display()))?;
+        }
+        let listener = UnixListener::bind(socket_path)
+            .with_context(|| format!("bind agent thread api socket {}", socket_path.display()))?;
+        fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("set socket permissions {}", socket_path.display()))?;
+        Ok(listener)
+    }
+
     fn write_discovery_file(path: &Path, discovery: &DiscoveryFile) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
@@ -263,11 +400,13 @@ mod unix {
         let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
         let bytes = serde_json::to_vec_pretty(discovery).context("encode discovery file")?;
         fs::write(&temporary, bytes).with_context(|| format!("write {}", temporary.display()))?;
+        #[cfg(unix)]
         fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
         fs::rename(&temporary, path).with_context(|| format!("publish discovery file {}", path.display()))?;
         Ok(())
     }
 
+    #[cfg(unix)]
     fn default_socket_path(workspace_root: &Path) -> PathBuf {
         let directory = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
@@ -286,6 +425,7 @@ mod unix {
             .join(agent_thread_api::DISCOVERY_FILE_NAME)
     }
 
+    #[cfg(unix)]
     fn stable_hash(path: &Path) -> u64 {
         let mut hash = 0xcbf29ce484222325_u64;
         for byte in path.as_os_str().to_string_lossy().bytes() {
@@ -295,7 +435,7 @@ mod unix {
         hash
     }
 
-    fn handle_stream(mut stream: UnixStream, sender: &async_channel::Sender<ApiCommand>) -> Result<()> {
+    fn handle_stream(mut stream: ApiStream, sender: &async_channel::Sender<ApiCommand>) -> Result<()> {
         stream.set_read_timeout(Some(MAX_REQUEST_TIMEOUT))?;
         stream.set_write_timeout(Some(MAX_REQUEST_TIMEOUT))?;
 
@@ -938,10 +1078,4 @@ mod unix {
     }
 }
 
-#[cfg(unix)]
-pub use unix::init;
-
-#[cfg(not(unix))]
-pub fn init(_cx: &mut gpui::App) {
-    // The generic Agent Thread API currently uses Unix domain sockets.
-}
+pub use server::init;

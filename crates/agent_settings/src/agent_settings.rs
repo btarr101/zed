@@ -269,6 +269,8 @@ pub struct AgentThreadApiSettings {
     pub enabled: bool,
     pub socket_path: Option<PathBuf>,
     pub discovery_path: Option<PathBuf>,
+    pub bind_address: Option<String>,
+    pub advertise_host: Option<String>,
 }
 
 impl AgentSettings {
@@ -834,16 +836,18 @@ impl Settings for AgentSettings {
             },
             thread_api: {
                 let thread_api = agent.thread_api.unwrap_or_default();
-                let path_setting = |value: Option<String>| {
+                let text_setting = |value: Option<String>| {
                     value
-                        .map(|path| path.trim().to_string())
-                        .filter(|path| !path.is_empty())
-                        .map(PathBuf::from)
+                        .map(|value| value.trim().to_string())
+                        .filter(|value| !value.is_empty())
                 };
+                let path_setting = |value: Option<String>| text_setting(value).map(PathBuf::from);
                 AgentThreadApiSettings {
                     enabled: thread_api.enabled.unwrap_or(false),
                     socket_path: path_setting(thread_api.socket_path),
                     discovery_path: path_setting(thread_api.discovery_path),
+                    bind_address: text_setting(thread_api.bind_address),
+                    advertise_host: text_setting(thread_api.advertise_host),
                 }
             },
             enable_feedback: agent.enable_feedback.unwrap(),

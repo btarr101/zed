@@ -226,6 +226,14 @@ pub struct AgentThreadApiSettingsContent {
     /// Optional explicit discovery file path. Defaults to
     /// `<workspace>/.zed/agent-thread-api.json`.
     pub discovery_path: Option<String>,
+    /// Optional TCP bind address (for example `127.0.0.1:0` or `0.0.0.0:0`).
+    ///
+    /// On Windows this defaults to `127.0.0.1:0`. On Unix, setting this opts
+    /// into TCP instead of a Unix domain socket.
+    pub bind_address: Option<String>,
+    /// Optional host written into the discovery endpoint for cross-host
+    /// clients (for example the Windows host address reachable from WSL).
+    pub advertise_host: Option<String>,
 }
 
 #[with_fallible_options]
