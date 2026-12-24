@@ -50,7 +50,7 @@ Written atomically (temp file + rename) when the listener starts, mode `0600` on
   "token": "83c6d3ee625c40d4a8873a78f4d1911a",
   "pid": 7988,
   "instance_id": "df96a6a4-36ef-417b-842d-074ebebafa4b",
-  "workspace": "/home/btarr/dev/mono"
+  "workspace": "/path/to/workspace"
 }
 ```
 
@@ -167,7 +167,7 @@ Result:
   "epoch": "a1e76170-e3fc-46a9-a629-f53451649e75",
   "protocol_version": 1,
   "pid": 7988,
-  "workspace": "/home/btarr/dev/mono",
+  "workspace": "/path/to/workspace",
   "capabilities": [
     "instance.info",
     "threads.list",
@@ -334,7 +334,7 @@ Zed maintains a session-id → thread-id alias map (`crates/agent/src/thread_ali
 ```python
 import json, socket
 
-discovery_path = "/home/btarr/dev/mono/.zed/agent-thread-api.json"
+discovery_path = "/path/to/workspace/.zed/agent-thread-api.json"
 with open(discovery_path, encoding="utf-8") as f:
     discovery = json.load(f)
 
